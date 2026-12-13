@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=かなフリック
+Name[en]=Kana Flick
+Comment=日本語かなテンキーOSK
+Exec=kana-flick
+Icon=kana-flick
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=japanese;kana;keyboard;osk;fcitx;
+X-KDE-StartupNotify=false

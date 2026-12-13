@@ -1,0 +1,231 @@
+#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQueue>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QVariant>
+#include <QFile>
+#include <QWindow>
+#include <QLockFile>
+#include <QSettings>
+#include <QDir>
+#include <linux/uinput.h>
+#include <linux/input-event-codes.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <cstring>
+
+class KeyboardBridge final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
+    Q_PROPERTY(bool inputEnabled READ inputEnabled NOTIFY statusChanged)
+public:
+    explicit KeyboardBridge(QObject *parent = nullptr) : QObject(parent) {
+        m_repeat.setInterval(60);
+        connect(&m_repeat, &QTimer::timeout, this, [this] { perform("KEY_BACKSPACE"); });
+        if (openUinput()) m_backend = "uinput";
+        else if (ydotoolAvailable()) m_backend = "ydotool";
+        refreshStatus();
+    }
+    ~KeyboardBridge() override { releaseAll(); if (m_fd >= 0) { ioctl(m_fd, UI_DEV_DESTROY); close(m_fd); } }
+    QString statusText() const { return m_status; }
+    bool inputEnabled() const { return !m_backend.isEmpty(); }
+
+    Q_INVOKABLE void checkStatus() { refreshStatus(); }
+    Q_INVOKABLE void typeText(const QString &text) {
+        if (text.isEmpty()) return;
+        for (QChar c : text) {
+            const auto spec = asciiKey(c);
+            if (spec.first < 0) { emit message("未対応の文字です"); return; }
+            sendChord(spec.second ? KEY_LEFTSHIFT : 0, spec.first);
+        }
+    }
+    Q_INVOKABLE void sendKey(const QString &name) {
+        static const QHash<QString, int> keys = {
+            {"KEY_BACKSPACE", KEY_BACKSPACE}, {"KEY_SPACE", KEY_SPACE}, {"KEY_ENTER", KEY_ENTER},
+            {"KEY_TAB", KEY_TAB}, {"KEY_ESC", KEY_ESC}, {"KEY_DELETE", KEY_DELETE},
+            {"KEY_LEFT", KEY_LEFT}, {"KEY_RIGHT", KEY_RIGHT}, {"KEY_UP", KEY_UP}, {"KEY_DOWN", KEY_DOWN},
+            {"KEY_ZENKAKUHANKAKU", KEY_ZENKAKUHANKAKU}, {"KEY_HENKAN", KEY_HENKAN},
+            {"KEY_MUHENKAN", KEY_MUHENKAN}, {"KEY_LEFTCTRL", KEY_LEFTCTRL}
+        };
+        if (name == "KEY_LEFTCTRL+KEY_SPACE") { sendChord(KEY_LEFTCTRL, KEY_SPACE); return; }
+        auto it = keys.constFind(name);
+        if (it == keys.cend()) { emit message("未対応のキーです"); return; }
+        enqueueOrSend(it.value());
+    }
+    Q_INVOKABLE void pressBackspace() {
+        perform("KEY_BACKSPACE");
+        m_backspaceHeld = true;
+        QTimer::singleShot(400, this, [this] { if (m_backspaceHeld) m_repeat.start(); });
+    }
+    Q_INVOKABLE void releaseBackspace() { m_backspaceHeld = false; m_repeat.stop(); }
+    Q_INVOKABLE void releaseAll() {
+        m_backspaceHeld = false;
+        m_repeat.stop();
+        if (m_fd >= 0) {
+            const auto pressed = m_pressed.values();
+            for (int key : pressed) writeEvent(EV_KEY, key, 0);
+        }
+    }
+signals:
+    void message(const QString &text);
+    void statusChanged();
+private:
+    static bool ydotoolAvailable() {
+        if (QStandardPaths::findExecutable("ydotool").isEmpty()) return false;
+        QString socket = qEnvironmentVariable("YDOTOOL_SOCKET");
+        if (socket.isEmpty()) {
+            const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+            socket = runtime.isEmpty() ? QDir::homePath() + "/.ydotool_socket" : runtime + "/.ydotool_socket";
+        }
+        struct stat info{};
+        return ::stat(QFile::encodeName(socket).constData(), &info) == 0 && S_ISSOCK(info.st_mode);
+    }
+    static QPair<int,bool> asciiKey(QChar c) {
+        ushort u = c.unicode();
+        // evdev letter codes follow physical keyboard positions, not alphabetic order.
+        static constexpr int letterCodes[] = {
+            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+            KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+            KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+        };
+        if (u >= 'a' && u <= 'z') return {letterCodes[u-'a'], false};
+        if (u >= 'A' && u <= 'Z') return {letterCodes[u-'A'], true};
+        if (u >= '0' && u <= '9') return {u == '0' ? KEY_0 : KEY_1 + (u-'1'), false};
+        switch (u) {
+        case ' ': return {KEY_SPACE,false}; case '-': return {KEY_MINUS,false}; case ',': return {KEY_COMMA,false};
+        case '.': return {KEY_DOT,false}; case '/': return {KEY_SLASH,false}; case ';': return {KEY_SEMICOLON,false};
+        case '\'': return {KEY_APOSTROPHE,false}; case '[': return {KEY_LEFTBRACE,false}; case ']': return {KEY_RIGHTBRACE,false};
+        case '\\': return {KEY_BACKSLASH,false}; case '`': return {KEY_GRAVE,false};
+        case '!': return {KEY_1,true}; case '@': return {KEY_2,true}; case '#': return {KEY_3,true};
+        case '$': return {KEY_4,true}; case '%': return {KEY_5,true}; case '^': return {KEY_6,true};
+        case '&': return {KEY_7,true}; case '*': return {KEY_8,true}; case '(': return {KEY_9,true}; case ')': return {KEY_0,true};
+        case '_': return {KEY_MINUS,true}; case '+': return {KEY_EQUAL,true}; case '{': return {KEY_LEFTBRACE,true};
+        case '}': return {KEY_RIGHTBRACE,true}; case ':': return {KEY_SEMICOLON,true}; case '"': return {KEY_APOSTROPHE,true};
+        case '<': return {KEY_COMMA,true}; case '>': return {KEY_DOT,true}; case '?': return {KEY_SLASH,true}; case '~': return {KEY_GRAVE,true};
+        default: return {-1,false};
+        }
+    }
+    bool openUinput() {
+        m_fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (m_fd < 0) return false;
+        ioctl(m_fd, UI_SET_EVBIT, EV_KEY);
+        ioctl(m_fd, UI_SET_EVBIT, EV_SYN);
+        for (int k = KEY_ESC; k <= KEY_MICMUTE; ++k) ioctl(m_fd, UI_SET_KEYBIT, k);
+        uinput_setup setup{}; setup.id.bustype = BUS_USB; setup.id.vendor = 0x1209; setup.id.product = 0xf1c5;
+        std::strncpy(setup.name, "kana-flick virtual keyboard", UINPUT_MAX_NAME_SIZE);
+        if (ioctl(m_fd, UI_DEV_SETUP, &setup) < 0 || ioctl(m_fd, UI_DEV_CREATE) < 0) {
+            close(m_fd); m_fd = -1; return false;
+        }
+        return true;
+    }
+    bool writeEvent(unsigned short type, unsigned short code, int value) {
+        input_event ev{}; ev.type=type; ev.code=code; ev.value=value;
+        if (write(m_fd, &ev, sizeof(ev)) != sizeof(ev)) return false;
+        if (type == EV_KEY) {
+            if (value) m_pressed.insert(code);
+            else m_pressed.remove(code);
+        }
+        if (type != EV_SYN) { input_event syn{}; syn.type=EV_SYN; syn.code=SYN_REPORT; return write(m_fd,&syn,sizeof(syn)) == sizeof(syn); }
+        return true;
+    }
+    bool uinputTap(int code, int modifier = 0) {
+        bool ok = !modifier || writeEvent(EV_KEY, modifier, 1);
+        if (ok) ok = writeEvent(EV_KEY, code, 1);
+        if (m_pressed.contains(code)) ok = writeEvent(EV_KEY, code, 0) && ok;
+        if (modifier && m_pressed.contains(modifier)) ok = writeEvent(EV_KEY, modifier, 0) && ok;
+        return ok;
+    }
+    void sendChord(int modifier, int code) {
+        if (m_backend == "uinput") { if (!uinputTap(code, modifier)) failBackend(); }
+        else if (m_backend == "ydotool") {
+            QStringList args{"key"};
+            if (modifier) args << QString::number(modifier) + ":1";
+            args << QString::number(code) + ":1" << QString::number(code) + ":0";
+            if (modifier) args << QString::number(modifier) + ":0";
+            enqueue(args);
+        } else emit message("入力バックエンドが利用できません");
+    }
+    void enqueueOrSend(int code) {
+        if (m_backend == "uinput") { if (!uinputTap(code)) failBackend(); }
+        else if (m_backend == "ydotool") enqueue({"key", QString::number(code) + ":1", QString::number(code) + ":0"});
+        else emit message("入力バックエンドが利用できません");
+    }
+    void perform(const QString &key) { sendKey(key); }
+    void enqueue(const QStringList &args) {
+        if (m_queue.size() >= 256) { emit message("入力が追いつきません"); return; }
+        m_queue.enqueue(args);
+        runNext();
+    }
+    void runNext() {
+        if (m_running || m_queue.isEmpty()) return;
+        m_running = true;
+        m_process = new QProcess(this);
+        m_process->setProgram(QStandardPaths::findExecutable("ydotool"));
+        m_process->setArguments(m_queue.dequeue());
+        connect(m_process, qOverload<int,QProcess::ExitStatus>(&QProcess::finished), this,
+                [this](int code, QProcess::ExitStatus) {
+            auto *p = m_process; m_process = nullptr; m_running = false;
+            if (code != 0) emit message("入力に失敗しました。ydotoold と uinput の権限を確認してください。");
+            p->deleteLater(); runNext();
+        });
+        connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+            m_running=false; emit message("ydotool を起動できません"); if (m_process) m_process->deleteLater(); m_process=nullptr; runNext();
+        });
+        m_process->start(); QTimer::singleShot(2000, m_process, [this] { if (m_process && m_process->state()!=QProcess::NotRunning) m_process->kill(); });
+    }
+    void failBackend() { releaseAll(); m_backend.clear(); emit message("uinputへの送信に失敗しました。入力を停止しました。"); refreshStatus(); }
+    void refreshStatus() {
+        QString fcitx = "未起動";
+        if (QStandardPaths::findExecutable("fcitx5-remote").size()) {
+            QProcess p; p.start("fcitx5-remote", {"-n"}); p.waitForFinished(500);
+            if (p.exitStatus()==QProcess::NormalExit && p.exitCode()==0) {
+                QString im=QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
+                QProcess state; state.start("fcitx5-remote", {}); state.waitForFinished(500);
+                const QString active=QString::fromLocal8Bit(state.readAllStandardOutput()).trimmed();
+                fcitx = QString("%1 (%2)").arg(im.isEmpty() ? "起動中" : im, active=="2" ? "有効" : "無効");
+            }
+        }
+        m_status = QString("入力: %1 / Fcitx5: %2").arg(m_backend.isEmpty() ? "利用不可" : m_backend, fcitx);
+        if (m_backend.isEmpty()) m_status += "\n/dev/uinputの権限、またはydotooldの起動を確認してください。";
+        emit statusChanged();
+    }
+    int m_fd=-1; QString m_backend, m_status; QSet<int> m_pressed; bool m_backspaceHeld=false;
+    QQueue<QStringList> m_queue; bool m_running=false; QProcess *m_process=nullptr; QTimer m_repeat;
+};
+
+int main(int argc, char *argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setApplicationName("Kana Flick");
+    app.setOrganizationName("org.kana.Flick");
+    QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtime.isEmpty()) runtime = QDir::tempPath();
+    QLockFile instanceLock(runtime + "/kana-flick.lock");
+    if (!instanceLock.tryLock(0)) return 0;
+    QSettings settings("org.kana.Flick", "KanaFlick");
+    KeyboardBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("KeyboardBridge", &bridge);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &bridge, &KeyboardBridge::releaseAll);
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(EXIT_FAILURE); }, Qt::QueuedConnection);
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/KanaFlick/main.qml")));
+    if (!engine.rootObjects().isEmpty()) {
+        auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst());
+        if (window) {
+            window->resize(settings.value("window/size", QSize(480,700)).toSize());
+            const auto saveSize = [window, &settings] {
+                settings.setValue("window/size", window->size());
+            };
+            QObject::connect(window, &QWindow::widthChanged, &app, saveSize);
+            QObject::connect(window, &QWindow::heightChanged, &app, saveSize);
+        }
+    }
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&settings] { settings.sync(); });
+    return app.exec();
+}
+#include "main.moc"
