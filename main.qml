@@ -35,6 +35,7 @@ ApplicationWindow {
         if (errors.length > 0)
             statusText = "キー配列の定義に問題があります: " + errors.join("; ")
         KeyboardBridge.checkStatus()
+        KeyboardBridge.flushPendingKwinMessage()
     }
 
     Timer {
@@ -164,6 +165,12 @@ ApplicationWindow {
         RowLayout {
             Layout.fillWidth: true
             Label { text: "かなフリック"; color: "white"; font.pixelSize: 20; font.bold: true; Layout.fillWidth: true }
+            ToolButton {
+                text: "最前面"
+                Accessible.name: "KWinの最前面ルールを登録"
+                Accessible.description: "KDEで常に最前面に表示するウィンドウルールを登録します"
+                onClicked: KeyboardBridge.installKwinRule()
+            }
             ToolButton { text: "×"; Accessible.name: "終了"; onClicked: Qt.quit() }
         }
         Label {

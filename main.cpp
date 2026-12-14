@@ -19,6 +19,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <cstring>
+#include <QEventLoop>
+#include <QTextStream>
+#include "kwinrule.h"
 
 class KeyboardBridge final : public QObject {
     Q_OBJECT
@@ -37,6 +40,34 @@ public:
     bool inputEnabled() const { return !m_backend.isEmpty(); }
 
     Q_INVOKABLE void checkStatus() { refreshStatus(); }
+    // Manual (re-)registration of the KWin keep-above rule from the
+    // header button. Explicit user action, so it runs regardless of
+    // the auto-registration opt-outs below.
+    Q_INVOKABLE void installKwinRule() { installKwinRuleInternal(true); }
+    // Called once at startup, before the QML engine loads, so the rule
+    // is in place before the window is first mapped. KDE sessions only;
+    // KANA_FLICK_NO_KWIN_RULE opts out. Once done (or when a matching
+    // rule already exists, e.g. created manually), a settings flag
+    // prevents re-adding a rule the user later deletes.
+    void prepareKwinRuleAuto() {
+        if (!KWinRule::isKdeSession())
+            return;
+        if (qEnvironmentVariableIsSet("KANA_FLICK_NO_KWIN_RULE"))
+            return;
+        QSettings settings(QStringLiteral("org.kana.Flick"),
+                           QStringLiteral("KanaFlick"));
+        if (settings.value(QStringLiteral("kwinRuleAutoDone"), false).toBool())
+            return;
+        installKwinRuleInternal(false);
+    }
+    // The auto-registration result is produced before QML connects to
+    // message(); QML calls this on completion to display it.
+    Q_INVOKABLE void flushPendingKwinMessage() {
+        if (!m_pendingKwinMessage.isEmpty()) {
+            emit message(m_pendingKwinMessage);
+            m_pendingKwinMessage.clear();
+        }
+    }
     // Fresh Fcitx5 state check, used only before the post-input ゛゜小
     // transform (which sends Backspace). If Fcitx5 is inactive the romaji
     // went in as plain letters, so replacing "the last kana" would delete
@@ -81,6 +112,38 @@ signals:
     void message(const QString &text);
     void statusChanged();
 private:
+    void installKwinRuleInternal(bool manual) {
+        const KWinRule::Result result = KWinRule::installKeepAboveRule(
+            KWinRule::defaultConfigPath(), QStringLiteral("kana-flick"),
+            QStringLiteral("かなフリック"));
+        const auto report = [this, manual](const QString &text) {
+            if (manual) emit message(text);
+            else m_pendingKwinMessage = text;
+        };
+        if (!result.ok()) {
+            report(QStringLiteral("KWinの最前面ルールを登録できませんでした: %1")
+                       .arg(result.error));
+            return;
+        }
+        QSettings settings(QStringLiteral("org.kana.Flick"),
+                           QStringLiteral("KanaFlick"));
+        settings.setValue(QStringLiteral("kwinRuleAutoDone"), true);
+        settings.sync();
+        if (result.status == KWinRule::Status::AlreadyPresent) {
+            if (manual)
+                report(QStringLiteral("KWinの最前面ルールは登録済みです"));
+            return;
+        }
+        report(result.status == KWinRule::Status::Updated
+                   ? QStringLiteral("KWinの最前面ルールを更新しました")
+                   : QStringLiteral("KWinに最前面ルールを登録しました"));
+        KWinRule::requestKWinReconfigure(this, [this](bool ok, const QString &) {
+            if (!ok)
+                emit message(QStringLiteral(
+                    "ルールは登録しましたが、KWinへの再読み込み依頼に失敗しました。次回ログイン時に有効になります"));
+        });
+    }
+    QString m_pendingKwinMessage;
     static bool ydotoolAvailable() {
         if (QStandardPaths::findExecutable("ydotool").isEmpty()) return false;
         QString socket = qEnvironmentVariable("YDOTOOL_SOCKET");
@@ -213,16 +276,70 @@ private:
     QQueue<QStringList> m_queue; bool m_running=false; QProcess *m_process=nullptr; QTimer m_repeat;
 };
 
+namespace {
+// --install-kwin-rule: register the rule and exit, without opening the
+// window or taking the single-instance lock (works while the app runs).
+int installKwinRuleCli(int argc, char *argv[]) {
+    QCoreApplication app(argc, argv);
+    app.setApplicationName("Kana Flick");
+    app.setOrganizationName("org.kana.Flick");
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+    const KWinRule::Result result = KWinRule::installKeepAboveRule(
+        KWinRule::defaultConfigPath(), QStringLiteral("kana-flick"),
+        QStringLiteral("かなフリック"));
+    if (!result.ok()) {
+        err << "KWinの最前面ルールを登録できませんでした: " << result.error << "\n";
+        return 1;
+    }
+    QSettings settings(QStringLiteral("org.kana.Flick"),
+                       QStringLiteral("KanaFlick"));
+    settings.setValue(QStringLiteral("kwinRuleAutoDone"), true);
+    settings.sync();
+    if (result.status == KWinRule::Status::AlreadyPresent) {
+        out << "KWinの最前面ルールは登録済みです\n";
+        return 0;
+    }
+    out << (result.status == KWinRule::Status::Updated
+                ? "KWinの最前面ルールを更新しました\n"
+                : "KWinに最前面ルールを登録しました\n");
+    bool finished = false;
+    bool reconfigured = false;
+    QEventLoop loop;
+    KWinRule::requestKWinReconfigure(&app, [&](bool ok, const QString &) {
+        reconfigured = ok;
+        finished = true;
+        loop.quit();
+    });
+    if (!finished) {
+        QTimer::singleShot(2500, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (!reconfigured)
+        out << "KWinへの再読み込み依頼に失敗しました。次回ログイン時に有効になります\n";
+    return 0;
+}
+} // namespace
+
 int main(int argc, char *argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        if (QString::fromLocal8Bit(argv[i])
+            == QStringLiteral("--install-kwin-rule"))
+            return installKwinRuleCli(argc, argv);
+    }
     QGuiApplication app(argc, argv);
     app.setApplicationName("Kana Flick");
     app.setOrganizationName("org.kana.Flick");
+    // Stable Wayland app_id / KWin window class, matching the installed
+    // kana-flick.desktop, so the keep-above rule can match this window.
+    app.setDesktopFileName(QStringLiteral("kana-flick"));
     QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (runtime.isEmpty()) runtime = QDir::tempPath();
     QLockFile instanceLock(runtime + "/kana-flick.lock");
     if (!instanceLock.tryLock(0)) return 0;
     QSettings settings("org.kana.Flick", "KanaFlick");
     KeyboardBridge bridge;
+    bridge.prepareKwinRuleAuto();
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("KeyboardBridge", &bridge);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &bridge, &KeyboardBridge::releaseAll);
@@ -239,8 +356,8 @@ int main(int argc, char *argv[]) {
             QObject::connect(window, &QWindow::heightChanged, &app, saveSize);
             // Bring to front on startup without requestActivate(), which
             // would steal focus from the target app. The stays-on-top flag
-            // is set in QML; compositors may still ignore both (Wayland),
-            // in which case a KWin window rule is the fallback (README).
+            // is set in QML; KWin on Wayland ignores it, so the
+            // auto-registered KWin keep-above rule does the real work.
             window->show();
             window->raise();
         }
