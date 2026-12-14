@@ -37,6 +37,11 @@ public:
     bool inputEnabled() const { return !m_backend.isEmpty(); }
 
     Q_INVOKABLE void checkStatus() { refreshStatus(); }
+    // Fresh Fcitx5 state check, used only before the post-input ゛゜小
+    // transform (which sends Backspace). If Fcitx5 is inactive the romaji
+    // went in as plain letters, so replacing "the last kana" would delete
+    // unrelated text; the caller must refuse in that case.
+    Q_INVOKABLE bool fcitxActive() { return fcitxState() == 2; }
     Q_INVOKABLE void typeText(const QString &text) {
         if (text.isEmpty()) return;
         for (QChar c : text) {
@@ -180,15 +185,24 @@ private:
         m_process->start(); QTimer::singleShot(2000, m_process, [this] { if (m_process && m_process->state()!=QProcess::NotRunning) m_process->kill(); });
     }
     void failBackend() { releaseAll(); m_backend.clear(); emit message("uinputへの送信に失敗しました。入力を停止しました。"); refreshStatus(); }
+    // fcitx5-remote state: 2 = active, 0/1 = inactive, -1 = unknown.
+    static int fcitxState() {
+        const QString remote = QStandardPaths::findExecutable("fcitx5-remote");
+        if (remote.isEmpty()) return -1;
+        QProcess p; p.start(remote, {}); p.waitForFinished(500);
+        if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return -1;
+        bool ok = false;
+        const int state = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed().toInt(&ok);
+        return ok ? state : -1;
+    }
     void refreshStatus() {
         QString fcitx = "未起動";
         if (QStandardPaths::findExecutable("fcitx5-remote").size()) {
             QProcess p; p.start("fcitx5-remote", {"-n"}); p.waitForFinished(500);
             if (p.exitStatus()==QProcess::NormalExit && p.exitCode()==0) {
                 QString im=QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
-                QProcess state; state.start("fcitx5-remote", {}); state.waitForFinished(500);
-                const QString active=QString::fromLocal8Bit(state.readAllStandardOutput()).trimmed();
-                fcitx = QString("%1 (%2)").arg(im.isEmpty() ? "起動中" : im, active=="2" ? "有効" : "無効");
+                fcitx = QString("%1 (%2)").arg(im.isEmpty() ? "起動中" : im,
+                                               fcitxState() == 2 ? "有効" : "無効");
             }
         }
         m_status = QString("入力: %1 / Fcitx5: %2").arg(m_backend.isEmpty() ? "利用不可" : m_backend, fcitx);
@@ -217,12 +231,18 @@ int main(int argc, char *argv[]) {
     if (!engine.rootObjects().isEmpty()) {
         auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst());
         if (window) {
-            window->resize(settings.value("window/size", QSize(480,700)).toSize());
+            window->resize(settings.value("window/size", QSize(540,700)).toSize());
             const auto saveSize = [window, &settings] {
                 settings.setValue("window/size", window->size());
             };
             QObject::connect(window, &QWindow::widthChanged, &app, saveSize);
             QObject::connect(window, &QWindow::heightChanged, &app, saveSize);
+            // Bring to front on startup without requestActivate(), which
+            // would steal focus from the target app. The stays-on-top flag
+            // is set in QML; compositors may still ignore both (Wayland),
+            // in which case a KWin window rule is the fallback (README).
+            window->show();
+            window->raise();
         }
     }
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&settings] { settings.sync(); });

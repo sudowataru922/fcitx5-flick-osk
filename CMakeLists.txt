@@ -10,7 +10,7 @@ qt_add_executable(kana-flick main.cpp)
 qt_add_qml_module(kana-flick
     URI KanaFlick
     VERSION 1.0
-    QML_FILES main.qml FlickKey.qml
+    QML_FILES main.qml FlickKey.qml KanaLogic.js
 )
 target_link_libraries(kana-flick PRIVATE Qt6::Quick)
 install(TARGETS kana-flick RUNTIME DESTINATION bin)

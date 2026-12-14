@@ -3,37 +3,47 @@ import QtQuick
 Item {
     id: root
     property string label: ""
+    // Values sent on commit, in [tap, left, up, right, down] order.
     property var syllables: []
+    // Display labels (kana) for the guide/preview, same order. Falls back
+    // to syllables when not provided.
+    property var displayLabels: []
+    property string accessibleName: ""
+    property string accessibleDescription: ""
+    property bool highlighted: false
+    property int labelFontSize: 25
     signal commit(string value)
     property real pressX: 0
     property real pressY: 0
     property int selection: 0
     Accessible.role: Accessible.Button
-    Accessible.name: label + "行"
-    Accessible.description: "タップまたは上下左右にフリックしてかなを入力"
+    Accessible.name: accessibleName || (label + "行")
+    Accessible.description: accessibleDescription
+        || "タップまたは上下左右にフリックしてかなを入力"
+
+    function displayAt(index) {
+        const text = displayLabels[index] !== undefined
+            ? displayLabels[index] : syllables[index]
+        return text ? text : "—"
+    }
 
     Rectangle {
         anchors.fill: parent
         radius: 12
-        color: pointer.pressed ? "#4b67a3" : "#292e3d"
-        border.color: "#454d60"
-        border.width: 1
+        color: pointer.pressed ? "#4b67a3"
+             : root.highlighted ? "#3d4a6b" : "#292e3d"
+        border.color: root.highlighted ? "#ffd166" : "#454d60"
+        border.width: root.highlighted ? 2 : 1
     }
     Text {
         anchors.centerIn: parent
+        width: parent.width - 8
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
         text: root.label
         color: "white"
-        font.pixelSize: 25
+        font.pixelSize: root.labelFontSize
         font.bold: true
-    }
-    Text {
-        anchors.centerIn: parent
-        visible: pointer.pressed && root.selection > 0
-        text: visible ? (root.syllables[root.selection] || "—") : ""
-        color: (root.syllables[root.selection] || "") === "" ? "#ff9e9e" : "white"
-        font.pixelSize: 30
-        font.bold: true
-        z: 2
     }
     Rectangle {
         anchors.fill: parent
@@ -43,11 +53,45 @@ Item {
         border.color: "#91b8ff"
         visible: pointer.pressed
         z: 1
-        Text { anchors.centerIn: parent; text: root.syllables[0] || "—"; color: "white"; font.pixelSize: 22 }
-        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "← " + (root.syllables[1] || "—"); color: root.selection === 1 ? "#ffd166" : "white"; font.pixelSize: 15 }
-        Text { anchors.top: parent.top; anchors.horizontalCenter: parent.horizontalCenter; text: "↑ " + (root.syllables[2] || "—"); color: root.selection === 2 ? "#ffd166" : "white"; font.pixelSize: 15 }
-        Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (root.syllables[3] || "—") + " →"; color: root.selection === 3 ? "#ffd166" : "white"; font.pixelSize: 15 }
-        Text { anchors.bottom: parent.bottom; anchors.horizontalCenter: parent.horizontalCenter; text: "↓ " + (root.syllables[4] || "—"); color: root.selection === 4 ? "#ffd166" : "white"; font.pixelSize: 15 }
+        Text {
+            anchors.centerIn: parent
+            text: root.displayAt(0)
+            color: root.selection === 0 ? "#ffd166" : "white"
+            font.pixelSize: 20
+            font.bold: root.selection === 0
+        }
+        Text {
+            anchors.left: parent.left
+            anchors.leftMargin: 4
+            anchors.verticalCenter: parent.verticalCenter
+            text: "← " + root.displayAt(1)
+            color: root.selection === 1 ? "#ffd166" : "white"
+            font.pixelSize: 14
+        }
+        Text {
+            anchors.top: parent.top
+            anchors.topMargin: 2
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "↑ " + root.displayAt(2)
+            color: root.selection === 2 ? "#ffd166" : "white"
+            font.pixelSize: 14
+        }
+        Text {
+            anchors.right: parent.right
+            anchors.rightMargin: 4
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.displayAt(3) + " →"
+            color: root.selection === 3 ? "#ffd166" : "white"
+            font.pixelSize: 14
+        }
+        Text {
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 2
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "↓ " + root.displayAt(4)
+            color: root.selection === 4 ? "#ffd166" : "white"
+            font.pixelSize: 14
+        }
     }
     MouseArea {
         id: pointer

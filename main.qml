@@ -3,47 +3,159 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
+import "KanaLogic.js" as KanaLogic
 
 ApplicationWindow {
     id: window
     visible: true
-    width: 480
+    width: 540
     height: 700
-    minimumWidth: 400
+    minimumWidth: 440
     minimumHeight: 560
     title: "かなフリック"
+    // Always-on-top without taking focus from the target app. Wayland
+    // compositors may ignore this; see README for the KWin window rule.
     flags: Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     color: "#171923"
     property string statusText: KeyboardBridge.statusText
-    property bool smallNext: false
-    property int voiceMode: 0
+    // Pre-input modifier: "" | "dakuten" | "handakuten" | "small"
+    property string preMode: ""
     property bool symbols: false
+    // Last OSK-sent kana for the post-input ゛゜小 transform. In memory
+    // only; never persisted or logged (see KanaLogic.js).
+    property var transformState: KanaLogic.createTransformState()
 
     Connections {
         target: KeyboardBridge
         function onMessage(text) { window.statusText = text }
         function onStatusChanged() { window.statusText = KeyboardBridge.statusText }
     }
-    Component.onCompleted: KeyboardBridge.checkStatus()
+    Component.onCompleted: {
+        const errors = KanaLogic.validateLayout()
+        if (errors.length > 0)
+            statusText = "キー配列の定義に問題があります: " + errors.join("; ")
+        KeyboardBridge.checkStatus()
+    }
 
-    function typeText(value) {
-        if (voiceMode !== 0) {
-            const voiced = voiceMode === 1
-                ? ({ka:"ga",ki:"gi",ku:"gu",ke:"ge",ko:"go",sa:"za",shi:"ji",su:"zu",se:"ze",so:"zo",
-                    ta:"da",chi:"di",tsu:"du",te:"de",to:"do",ha:"ba",hi:"bi",fu:"bu",he:"be",ho:"bo",u:"vu"})
-                : ({ha:"pa",hi:"pi",fu:"pu",he:"pe",ho:"po"})
-            if (!voiced[value]) { statusText = "このかなには濁点を付けられません"; return }
-            value = voiced[value]
-            voiceMode = 0
-        } else if (smallNext) {
-            const small = ({a:"xa",i:"xi",u:"xu",e:"xe",o:"xo",ya:"xya",yu:"xyu",yo:"xyo",tsu:"xtsu"})[value]
-            if (!small) { statusText = "このキーに小書き文字はありません"; return }
-            value = small
-            smallNext = false
+    Timer {
+        id: expiryTimer
+        interval: KanaLogic.TRANSFORM_EXPIRY_MS
+        onTriggered: window.invalidateTransform()
+    }
+
+    function invalidateTransform() {
+        transformState = KanaLogic.invalidateTransform(transformState)
+        expiryTimer.stop()
+    }
+    function recordKana(value) {
+        transformState = KanaLogic.recordKana(transformState, value, Date.now())
+        expiryTimer.restart()
+    }
+    function preModeLabel() {
+        return preMode === "dakuten" ? "゛先行中"
+             : preMode === "handakuten" ? "゜先行中"
+             : preMode === "small" ? "小先行中" : ""
+    }
+
+    function typeKana(value) {
+        if (!KeyboardBridge.inputEnabled) {
+            invalidateTransform()
+            statusText = "入力バックエンドが利用できません"
+            return
+        }
+        if (preMode !== "") {
+            const result = KanaLogic.applyPreMode(preMode, value)
+            if (!result.ok) { statusText = result.message; return }
+            value = result.value
+            preMode = ""
+        }
+        KeyboardBridge.typeText(value)
+        recordKana(value)
+    }
+    function typeSymbol(value) {
+        invalidateTransform()
+        if (!KeyboardBridge.inputEnabled) {
+            statusText = "入力バックエンドが利用できません"
+            return
         }
         KeyboardBridge.typeText(value)
     }
-    function sendKey(value) { KeyboardBridge.sendKey(value) }
+    function sendUtility(action) {
+        invalidateTransform()
+        if (!KeyboardBridge.inputEnabled) {
+            statusText = "入力バックエンドが利用できません"
+            return
+        }
+        if (action === "space") KeyboardBridge.sendKey("KEY_SPACE")
+        else if (action === "enter") KeyboardBridge.sendKey("KEY_ENTER")
+        else if (action === "eisu") KeyboardBridge.sendKey("KEY_ZENKAKUHANKAKU")
+    }
+
+    function modifierAction(token) {
+        if (token === KanaLogic.MODIFIER_CYCLE_TOKEN) {
+            cycleLastKana()
+            return
+        }
+        // Arming/cancelling pre-mode invalidates the post-input target:
+        // the next thing sent will not be a plain continuation.
+        invalidateTransform()
+        if (token === KanaLogic.PRE_DAKUTEN_TOKEN) {
+            preMode = "dakuten"
+            statusText = "次のかなに濁点を付けます（゛゜小を下フリックで取消）"
+        } else if (token === KanaLogic.PRE_HANDAKUTEN_TOKEN) {
+            preMode = "handakuten"
+            statusText = "次のかなに半濁点を付けます（゛゜小を下フリックで取消）"
+        } else if (token === KanaLogic.PRE_SMALL_TOKEN) {
+            preMode = "small"
+            statusText = "次のかなを小書きにします（゛゜小を下フリックで取消）"
+        } else if (token === KanaLogic.PRE_CANCEL_TOKEN) {
+            preMode = ""
+            statusText = "先行指定を取り消しました"
+        }
+    }
+
+    function cycleLastKana() {
+        // Check local eligibility first so fcitx5-remote only runs when a
+        // transform is actually possible. Never send Backspace unless
+        // every condition holds: a wrong Backspace would delete text
+        // this OSK did not type.
+        let result = KanaLogic.transformEligibility(transformState, Date.now(), true)
+        if (!result.eligible) {
+            if (result.reason === "no-cycle")
+                statusText = "直前のかなには濁点・半濁点・小書きを付けられません"
+            else if (result.reason === "expired")
+                statusText = "直前のかなを変更できる時間が過ぎました。先行指定（゛゜小を左右・上フリック）を使ってください"
+            else
+                statusText = "変更できる直前のかながありません。かなを打った直後に押すか、先行指定（゛゜小を左右・上フリック）を使ってください"
+            invalidateTransform()
+            return
+        }
+        if (!KeyboardBridge.inputEnabled) {
+            invalidateTransform()
+            statusText = "入力バックエンドが利用できません"
+            return
+        }
+        if (!KeyboardBridge.fcitxActive()) {
+            invalidateTransform()
+            statusText = "Fcitx5が有効でないため直前のかなを変更しません。先行指定（゛゜小を左右・上フリック）を使ってください"
+            return
+        }
+        // One Backspace removes the uncommitted kana in Mozc, then the
+        // replacement romaji is sent. Both backends preserve order:
+        // uinput writes synchronously, ydotool goes through a FIFO queue.
+        KeyboardBridge.sendKey("KEY_BACKSPACE")
+        KeyboardBridge.typeText(result.next)
+        recordKana(result.next)
+    }
+
+    function punctuationAction(value) {
+        if (value === KanaLogic.SYMBOL_LAYER_TOKEN) {
+            invalidateTransform()
+            symbols = true
+            return
+        }
+        typeSymbol(value)
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -63,74 +175,72 @@ ApplicationWindow {
         }
         Label {
             Layout.fillWidth: true
-            text: window.symbols ? "記号レイヤー" : "タップ: 行の先頭　／　上下左右: フリック"
-            color: "#aebbd0"; font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter
+            text: window.symbols ? "記号レイヤー（戻るでかなへ）"
+                : window.preMode !== "" ? window.preModeLabel() + "：次のかなに適用します"
+                : "タップ／フリックで入力　゛゜小タップで直前のかなを変更"
+            color: window.preMode !== "" ? "#ffd166" : "#aebbd0"
+            font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter
         }
         GridLayout {
             Layout.fillWidth: true; Layout.fillHeight: true
-            columns: 3; rowSpacing: 7; columnSpacing: 7
+            columns: 4; rowSpacing: 7; columnSpacing: 7
             Repeater {
-                model: window.symbols
-                    ? [{label:"、",value:","},{label:"。",value:"."},{label:"？",value:"?"},
-                       {label:"！",value:"!"},{label:"「",value:"["},{label:"」",value:"]"},
-                       {label:"（",value:"("},{label:"）",value:")"},{label:"・",value:"/"},
-                       {label:"…",value:"..."},{label:"ー",value:"-"},{label:"戻る",back:true}]
-                    : [{label:"あ",flick:["a","i","u","e","o"]},
-                       {label:"か",flick:["ka","ki","ku","ke","ko"]},{label:"さ",flick:["sa","shi","su","se","so"]},
-                       {label:"た",flick:["ta","chi","tsu","te","to"]},{label:"な",flick:["na","ni","nu","ne","no"]},
-                       {label:"は",flick:["ha","hi","fu","he","ho"]},{label:"ま",flick:["ma","mi","mu","me","mo"]},
-                       {label:"や",flick:["ya","yu","yo","",""]},{label:"ら",flick:["ra","ri","ru","re","ro"]},
-                       {label:"わ",flick:["wa","wo","nn","-",""]},
-                       {label:"、。",symbols:true},{label:"⌫",backspace:true}]
+                model: KanaLogic.allCells(window.symbols)
                 delegate: Item {
                     id: cell
                     required property var modelData
                     Layout.fillWidth: true; Layout.fillHeight: true
+                    Layout.preferredWidth: cell.modelData.col === 3 ? 72 : 110
+                    Layout.minimumWidth: cell.modelData.col === 3 ? 56 : 72
+                    Layout.minimumHeight: 64
                     FlickKey {
                         anchors.fill: parent
                         visible: cell.modelData.flick !== undefined
-                        label: cell.modelData.label
+                        label: cell.modelData.type === "modifier" && window.preMode !== ""
+                            ? window.preModeLabel() : cell.modelData.label
+                        labelFontSize: cell.modelData.type === "kana" ? 25 : 17
+                        highlighted: cell.modelData.type === "modifier"
+                            && window.preMode !== ""
                         syllables: cell.modelData.flick || []
-                        onCommit: function(value) { window.typeText(value) }
+                        displayLabels: cell.modelData.flickLabels || []
+                        accessibleName: cell.modelData.accessibleName || ""
+                        accessibleDescription: cell.modelData.accessibleDescription || ""
+                        onCommit: function(value) {
+                            if (cell.modelData.type === "kana") window.typeKana(value)
+                            else if (cell.modelData.type === "modifier") window.modifierAction(value)
+                            else if (cell.modelData.type === "punctuation") window.punctuationAction(value)
+                        }
                     }
                     Button {
                         anchors.fill: parent
                         visible: cell.modelData.flick === undefined
                         text: cell.modelData.label
-                        Accessible.name: cell.modelData.backspace ? "1文字削除" : cell.modelData.symbols ? "記号レイヤー" : cell.modelData.value || "戻る"
+                        font.pixelSize: cell.modelData.type === "utility" ? 15 : 22
+                        Accessible.name: cell.modelData.accessibleName || cell.modelData.label
+                        Accessible.description: cell.modelData.accessibleDescription || ""
                         onClicked: {
-                            if (cell.modelData.back) window.symbols = false
-                            else if (cell.modelData.symbols) window.symbols = true
-                            else if (cell.modelData.backspace) { /* press handler sends the first delete */ }
-                            else window.typeText(cell.modelData.value)
+                            if (cell.modelData.type === "back") {
+                                window.invalidateTransform()
+                                window.symbols = false
+                            } else if (cell.modelData.type === "symbol") {
+                                window.typeSymbol(cell.modelData.value)
+                            } else if (cell.modelData.action === "backspace") {
+                                // press handler sends the first delete
+                            } else if (cell.modelData.type === "utility") {
+                                window.sendUtility(cell.modelData.action)
+                            }
                         }
-                        onPressed: if (cell.modelData.backspace) KeyboardBridge.pressBackspace()
-                        onReleased: if (cell.modelData.backspace) KeyboardBridge.releaseBackspace()
-                        onCanceled: if (cell.modelData.backspace) KeyboardBridge.releaseBackspace()
+                        onPressed: if (cell.modelData.action === "backspace") {
+                            window.invalidateTransform()
+                            KeyboardBridge.pressBackspace()
+                        }
+                        onReleased: if (cell.modelData.action === "backspace")
+                            KeyboardBridge.releaseBackspace()
+                        onCanceled: if (cell.modelData.action === "backspace")
+                            KeyboardBridge.releaseBackspace()
                     }
                 }
             }
-        }
-        GridLayout {
-            Layout.fillWidth: true; columns: 3; rowSpacing: 5; columnSpacing: 5
-            Button {
-                Layout.fillWidth: true; text: window.voiceMode === 1 ? "゛ON" : "゛濁点"
-                Accessible.name: "濁点切替"
-                onClicked: { window.voiceMode = window.voiceMode === 1 ? 0 : 1; window.smallNext = false }
-            }
-            Button {
-                Layout.fillWidth: true; text: window.voiceMode === 2 ? "゜ON" : "゜半濁点"
-                Accessible.name: "半濁点切替"
-                onClicked: { window.voiceMode = window.voiceMode === 2 ? 0 : 2; window.smallNext = false }
-            }
-            Button {
-                Layout.fillWidth: true; text: window.smallNext ? "小書き ON" : "小書き"
-                Accessible.name: "小書き切替"
-                onClicked: { window.smallNext = !window.smallNext; if (window.smallNext) window.voiceMode = 0 }
-            }
-            Button { Layout.fillWidth: true; text:"変換 / 空白"; Accessible.name:"変換または空白"; onClicked: window.sendKey("KEY_SPACE") }
-            Button { Layout.fillWidth: true; text:"確定 / 改行"; Accessible.name:"確定または改行"; onClicked: window.sendKey("KEY_ENTER") }
-            Button { Layout.fillWidth: true; text:"英数 / かな"; Accessible.name:"英数かな切替"; onClicked: window.sendKey("KEY_ZENKAKUHANKAKU") }
         }
     }
 }
