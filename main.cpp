@@ -40,7 +40,8 @@ public:
     bool inputEnabled() const { return !m_backend.isEmpty(); }
 
     Q_INVOKABLE void checkStatus() { refreshStatus(); }
-    // Manual (re-)registration of the KWin keep-above rule from the
+    // Manual (re-)registration of the KWin window rule (keep-above +
+    // acceptfocus=false, both forced) from the
     // header button. Explicit user action, so it runs regardless of
     // the auto-registration opt-outs below.
     Q_INVOKABLE void installKwinRule() { installKwinRuleInternal(true); }
@@ -56,8 +57,19 @@ public:
             return;
         QSettings settings(QStringLiteral("org.kana.Flick"),
                            QStringLiteral("KanaFlick"));
-        if (settings.value(QStringLiteral("kwinRuleAutoDone"), false).toBool())
+        if (settings.value(QStringLiteral("kwinRuleAutoDoneV2"), false).toBool())
             return;
+        // Migration from the keep-above-only rule: if the old flag is set
+        // but no keep-above rule exists, the user deleted it on purpose;
+        // do not re-add, just mark the migration as handled.
+        if (settings.value(QStringLiteral("kwinRuleAutoDone"), false).toBool()
+            && !KWinRule::hasKeepAboveRule(KWinRule::defaultConfigPath(),
+                                           QStringLiteral("kana-flick"),
+                                           QStringLiteral("かなフリック"))) {
+            settings.setValue(QStringLiteral("kwinRuleAutoDoneV2"), true);
+            settings.sync();
+            return;
+        }
         installKwinRuleInternal(false);
     }
     // The auto-registration result is produced before QML connects to
@@ -121,22 +133,23 @@ private:
             else m_pendingKwinMessage = text;
         };
         if (!result.ok()) {
-            report(QStringLiteral("KWinの最前面ルールを登録できませんでした: %1")
+            report(QStringLiteral("KWinの最前面・フォーカスルールを登録できませんでした: %1")
                        .arg(result.error));
             return;
         }
         QSettings settings(QStringLiteral("org.kana.Flick"),
                            QStringLiteral("KanaFlick"));
         settings.setValue(QStringLiteral("kwinRuleAutoDone"), true);
+        settings.setValue(QStringLiteral("kwinRuleAutoDoneV2"), true);
         settings.sync();
         if (result.status == KWinRule::Status::AlreadyPresent) {
             if (manual)
-                report(QStringLiteral("KWinの最前面ルールは登録済みです"));
+                report(QStringLiteral("KWinの最前面・フォーカスルールは登録済みです"));
             return;
         }
         report(result.status == KWinRule::Status::Updated
-                   ? QStringLiteral("KWinの最前面ルールを更新しました")
-                   : QStringLiteral("KWinに最前面ルールを登録しました"));
+                   ? QStringLiteral("KWinの最前面・フォーカスルールを更新しました")
+                   : QStringLiteral("KWinに最前面・フォーカスルールを登録しました"));
         KWinRule::requestKWinReconfigure(this, [this](bool ok, const QString &) {
             if (!ok)
                 emit message(QStringLiteral(
@@ -289,20 +302,21 @@ int installKwinRuleCli(int argc, char *argv[]) {
         KWinRule::defaultConfigPath(), QStringLiteral("kana-flick"),
         QStringLiteral("かなフリック"));
     if (!result.ok()) {
-        err << "KWinの最前面ルールを登録できませんでした: " << result.error << "\n";
+        err << "KWinの最前面・フォーカスルールを登録できませんでした: " << result.error << "\n";
         return 1;
     }
     QSettings settings(QStringLiteral("org.kana.Flick"),
                        QStringLiteral("KanaFlick"));
     settings.setValue(QStringLiteral("kwinRuleAutoDone"), true);
+    settings.setValue(QStringLiteral("kwinRuleAutoDoneV2"), true);
     settings.sync();
     if (result.status == KWinRule::Status::AlreadyPresent) {
-        out << "KWinの最前面ルールは登録済みです\n";
+        out << "KWinの最前面・フォーカスルールは登録済みです\n";
         return 0;
     }
     out << (result.status == KWinRule::Status::Updated
-                ? "KWinの最前面ルールを更新しました\n"
-                : "KWinに最前面ルールを登録しました\n");
+                ? "KWinの最前面・フォーカスルールを更新しました\n"
+                : "KWinに最前面・フォーカスルールを登録しました\n");
     bool finished = false;
     bool reconfigured = false;
     QEventLoop loop;
@@ -331,7 +345,7 @@ int main(int argc, char *argv[]) {
     app.setApplicationName("Kana Flick");
     app.setOrganizationName("org.kana.Flick");
     // Stable Wayland app_id / KWin window class, matching the installed
-    // kana-flick.desktop, so the keep-above rule can match this window.
+    // kana-flick.desktop, so the window rule can match this window.
     app.setDesktopFileName(QStringLiteral("kana-flick"));
     QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (runtime.isEmpty()) runtime = QDir::tempPath();
@@ -357,7 +371,8 @@ int main(int argc, char *argv[]) {
             // Bring to front on startup without requestActivate(), which
             // would steal focus from the target app. The stays-on-top flag
             // is set in QML; KWin on Wayland ignores it, so the
-            // auto-registered KWin keep-above rule does the real work.
+            // auto-registered KWin window rule (keep-above +
+            // acceptfocus=false) does the real work.
             window->show();
             window->raise();
         }
